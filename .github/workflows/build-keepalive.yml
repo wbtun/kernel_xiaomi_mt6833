@@ -67,7 +67,7 @@ jobs:
             if curl -LSs --max-time 120 -o /tmp/ksu-setup.sh \
                  "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/$tag/kernel/setup.sh" \
                && [ -s /tmp/ksu-setup.sh ] && bash /tmp/ksu-setup.sh "$tag"; then
-              if grep -q "drivers/kernelsu" "$GITHUB_WORKSPACE/drivers/Makefile" 2>/dev/null; then
+              if [ -e "$GITHUB_WORKSPACE/drivers/kernelsu" ] && grep -q kernelsu "$GITHUB_WORKSPACE/Kconfig"; then
                 echo "KSU_APPLIED=1" >> "$GITHUB_ENV"
                 echo "::notice::KernelSU $tag integrated"
                 break
@@ -75,9 +75,17 @@ jobs:
             fi
             echo "::warning::KernelSU $tag failed, restoring tree"
             git checkout -- . 2>/dev/null || true
+            rm -rf "$GITHUB_WORKSPACE/KernelSU" "$GITHUB_WORKSPACE/drivers/kernelsu"
             git clean -fdq drivers fs kernel security include scripts 2>/dev/null || true
           done
-          [ "${KSU_APPLIED:-0}" = "1" ] || echo "::warning::KernelSU not integrated, building without root support"
+          if [ "${KSU_APPLIED:-0}" = "1" ]; then
+            # 提交改动，否则 scripts/setlocalversion 会给版本串加 '+'，导致驱动 vermagic 不匹配
+            git add -A >/dev/null 2>&1 || true
+            git -c user.email=ci@local -c user.name=ci commit -q -m "ci: integrate KernelSU" --allow-empty || true
+            echo "tree status after commit:"; git status --porcelain | head -5
+          else
+            echo "::warning::KernelSU not integrated, building without root support"
+          fi
 
       - name: Configure kernel
         run: |
@@ -120,6 +128,7 @@ jobs:
           if [ "${KSU_APPLIED:-0}" = "1" ]; then
             "$R/scripts/config" --file "$R/.config" -e KSU
           fi
+          echo "=== ksu marker before olddefconfig: $(grep -c '^CONFIG_KSU=y' "$R/.config" || true) ==="
 
           "$R/scripts/config" --file "$R/.config" \
             -d LOCALVERSION_AUTO --set-str LOCALVERSION "$PINNED_VERSION"
@@ -128,6 +137,10 @@ jobs:
 
           echo "=== config check ==="
           grep -E "^CONFIG_KSU=|^CONFIG_LOCALVERSION|^CONFIG_MODVERSIONS" "$R/.config" || true
+          if [ "${KSU_APPLIED:-0}" = "1" ] && ! grep -q "^CONFIG_KSU=y" "$R/.config"; then
+            echo "::error::KernelSU integrated but CONFIG_KSU not enabled"
+            exit 1
+          fi
 
       - name: Build Image
         run: |
