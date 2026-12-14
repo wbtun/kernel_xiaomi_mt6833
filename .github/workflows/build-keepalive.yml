@@ -1,6 +1,11 @@
 name: build-keepalive
 on:
   workflow_dispatch:
+    inputs:
+      ksu:
+        description: 'integrate KernelSU (keeps existing root manager working)'
+        type: boolean
+        default: true
   push:
     branches: [ keepalive ]
 
@@ -8,6 +13,8 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
+    env:
+      PINNED_VERSION: '-4k-g24cc801b33e0'
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -17,7 +24,7 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev rsync zip python3 cpio file
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev rsync zip python3 cpio file git
 
       - name: Fetch toolchain
         run: |
@@ -49,6 +56,28 @@ jobs:
           export PATH="$HOME/tc/bin:$PATH"
           command -v clang || { echo "::error::no clang available"; exit 1; }
           clang --version | head -2
+
+      - name: Integrate KernelSU
+        if: ${{ inputs.ksu != false }}
+        run: |
+          set -u
+          cd "$GITHUB_WORKSPACE"
+          for tag in v3.0.0 main; do
+            echo "== try KernelSU $tag"
+            if curl -LSs --max-time 120 -o /tmp/ksu-setup.sh \
+                 "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/$tag/kernel/setup.sh" \
+               && [ -s /tmp/ksu-setup.sh ] && bash /tmp/ksu-setup.sh "$tag"; then
+              if grep -q "drivers/kernelsu" "$GITHUB_WORKSPACE/drivers/Makefile" 2>/dev/null; then
+                echo "KSU_APPLIED=1" >> "$GITHUB_ENV"
+                echo "::notice::KernelSU $tag integrated"
+                break
+              fi
+            fi
+            echo "::warning::KernelSU $tag failed, restoring tree"
+            git checkout -- . 2>/dev/null || true
+            git clean -fdq drivers fs kernel security include scripts 2>/dev/null || true
+          done
+          [ "${KSU_APPLIED:-0}" = "1" ] || echo "::warning::KernelSU not integrated, building without root support"
 
       - name: Configure kernel
         run: |
@@ -88,10 +117,17 @@ jobs:
           "$R/scripts/config" --file "$R/.config" \
             -d ZRAM_DEF_COMP_LZORLE -e ZRAM_DEF_COMP_LZ4 --set-str ZRAM_DEF_COMP lz4
 
+          if [ "${KSU_APPLIED:-0}" = "1" ]; then
+            "$R/scripts/config" --file "$R/.config" -e KSU
+          fi
+
+          "$R/scripts/config" --file "$R/.config" \
+            -d LOCALVERSION_AUTO --set-str LOCALVERSION "$PINNED_VERSION"
+
           make "${A[@]}" olddefconfig
 
           echo "=== config check ==="
-          grep -E "CONFIG_KSU|CONFIG_LOCALVERSION|CONFIG_CMDLINE=" "$R/.config" || true
+          grep -E "^CONFIG_KSU=|^CONFIG_LOCALVERSION|^CONFIG_MODVERSIONS" "$R/.config" || true
 
       - name: Build Image
         run: |
@@ -110,8 +146,9 @@ jobs:
           gzip -9 -c artifact/Image > artifact/Image.gz
           cp "$R/.config" artifact/kernel.config.txt
           grep -a -o -m1 "Linux version [0-9][^ ]*" artifact/Image | head -1 > artifact/version.txt || true
-          ls -lh artifact
-          cat artifact/version.txt || true
+          if grep -aq "KernelSU" artifact/Image; then echo "ksu=yes" >> artifact/version.txt; else echo "ksu=no" >> artifact/version.txt; fi
+          echo "=== version ==="
+          cat artifact/version.txt
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
