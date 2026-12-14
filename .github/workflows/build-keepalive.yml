@@ -88,20 +88,10 @@ jobs:
             echo "::warning::KernelSU not integrated, building without root support"
           fi
 
-      - name: Pin version string
-        run: |
-          set -e
-          cd "$GITHUB_WORKSPACE"
-          # 让 scripts/setlocalversion 输出为空：版本串只由 CONFIG_LOCALVERSION 决定，
-          # 避免追加 '+' 或 '-dirty' 导致与作者编译的 .ko vermagic 不匹配
-          printf '#!/bin/sh\nexit 0\n' > scripts/setlocalversion
-          chmod +x scripts/setlocalversion
-          echo "setlocalversion neutered:"
-          cat scripts/setlocalversion
-
       - name: Configure kernel
         run: |
           set -e
+          export LOCALVERSION=
           R="$GITHUB_WORKSPACE"
           DM="$R/kernel_device_modules-6.6"
           A=(-C "$R" ARCH=arm64 LLVM=1 LLVM_IAS=1 KCONFIG_EXT_PREFIX="kernel_device_modules-6.6/")
@@ -157,6 +147,7 @@ jobs:
       - name: Build Image
         run: |
           set -o pipefail
+          export LOCALVERSION=
           R="$GITHUB_WORKSPACE"
           A=(-C "$R" ARCH=arm64 LLVM=1 LLVM_IAS=1 KCONFIG_EXT_PREFIX="kernel_device_modules-6.6/")
           make "${A[@]}" -k -j"$(nproc)" Image 2>&1 | tee "$R/build.log"
@@ -170,12 +161,15 @@ jobs:
           cp "$R/arch/arm64/boot/Image" artifact/Image
           gzip -9 -c artifact/Image > artifact/Image.gz
           cp "$R/.config" artifact/kernel.config.txt
-          grep -a -o -m1 "Linux version [0-9][^ ]*" artifact/Image | head -1 > artifact/version.txt || true
+          VM=$(grep -a -o -m1 -E "[0-9]+\.[0-9]+\.[0-9]+[^ ]* SMP preempt mod_unload modversions aarch64" artifact/Image || true)
+          echo "vermagic: $VM"
+          printf "%s\n" "$VM" > artifact/version.txt
           if grep -aq "KernelSU" artifact/Image; then echo "ksu=yes" >> artifact/version.txt; else echo "ksu=no" >> artifact/version.txt; fi
           echo "=== version ==="
           cat artifact/version.txt
-          if grep -q "+" artifact/version.txt; then
-            echo "::error::version string still has '+' suffix, vermagic will not match modules"
+          EXPECT="6.6.30-4k-g24cc801b33e0 SMP preempt mod_unload modversions aarch64"
+          if [ "$VM" != "$EXPECT" ]; then
+            echo "::error::vermagic mismatch, author .ko modules would refuse to load"
             exit 1
           fi
 
