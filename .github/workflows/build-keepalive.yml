@@ -6,7 +6,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 355
     steps:
       - name: Checkout source
@@ -26,8 +26,7 @@ jobs:
           OK=0
           for br in main master; do
             for url in \
-              "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$br/clang-r510928.tar.gz" \
-              "https://android.googlesource.com/kernel/prebuilts/linux-x86_64/clang-r510928/+archive/refs/heads/$br.tar.gz"; do
+              "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/$br/clang-r510928.tar.gz"; do
               echo "try: $url"
               if curl -fsSL --retry 2 --max-time 600 -o /tmp/clang.tgz "$url"; then
                 if file /tmp/clang.tgz | grep -qi gzip; then
@@ -40,7 +39,8 @@ jobs:
 
           if [ "$OK" != "1" ]; then
             echo "::warning::AOSP prebuilt unavailable, falling back to apt clang-18"
-            sudo apt-get install -y -qq clang-18 lld-18 llvm-18
+            sudo apt-get install -y -qq clang-18 lld-18 llvm-18 || \
+              sudo apt-get install -y -qq clang lld llvm || true
             mkdir -p "$HOME/tc/bin"
             for b in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-size llvm-strip; do
               src=$(command -v "${b}-18" || command -v "$b" || true)
@@ -50,8 +50,9 @@ jobs:
 
           echo "$HOME/tc/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/tc/bin:$PATH"
+          command -v clang || { echo "::error::no clang available"; exit 1; }
           clang --version | head -3
-          ld.lld --version | head -1
+          (ld.lld --version || ld.lld-18 --version) 2>&1 | head -1
 
       - name: Configure kernel
         run: |
