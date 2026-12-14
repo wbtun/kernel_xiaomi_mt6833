@@ -67,7 +67,8 @@ jobs:
             if curl -LSs --max-time 120 -o /tmp/ksu-setup.sh \
                  "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/$tag/kernel/setup.sh" \
                && [ -s /tmp/ksu-setup.sh ] && bash /tmp/ksu-setup.sh "$tag"; then
-              if [ -e "$GITHUB_WORKSPACE/drivers/kernelsu" ] && grep -q kernelsu "$GITHUB_WORKSPACE/Kconfig"; then
+              if grep -q "CONFIG_KSU" "$GITHUB_WORKSPACE/drivers/Makefile" 2>/dev/null \
+                 && grep -q "drivers/kernelsu/Kconfig" "$GITHUB_WORKSPACE/drivers/Kconfig" 2>/dev/null; then
                 echo "KSU_APPLIED=1" >> "$GITHUB_ENV"
                 echo "::notice::KernelSU $tag integrated"
                 break
@@ -86,6 +87,14 @@ jobs:
           else
             echo "::warning::KernelSU not integrated, building without root support"
           fi
+
+      - name: Pin version tag
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          git tag -a v6.6.30 -m "ci: pin version" 2>/dev/null || true
+          echo "describe: $(git describe --match=v6.6.30 2>/dev/null || echo NONE)"
+          echo "status: $(git status --porcelain | wc -l) dirty entries"
 
       - name: Configure kernel
         run: |
@@ -162,6 +171,10 @@ jobs:
           if grep -aq "KernelSU" artifact/Image; then echo "ksu=yes" >> artifact/version.txt; else echo "ksu=no" >> artifact/version.txt; fi
           echo "=== version ==="
           cat artifact/version.txt
+          if grep -q "+" artifact/version.txt; then
+            echo "::error::version string still has '+' suffix, vermagic will not match modules"
+            exit 1
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
