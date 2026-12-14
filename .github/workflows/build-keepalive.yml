@@ -88,13 +88,16 @@ jobs:
             echo "::warning::KernelSU not integrated, building without root support"
           fi
 
-      - name: Pin version tag
+      - name: Pin version string
         run: |
           set -e
           cd "$GITHUB_WORKSPACE"
-          git tag -a v6.6.30 -m "ci: pin version" 2>/dev/null || true
-          echo "describe: $(git describe --match=v6.6.30 2>/dev/null || echo NONE)"
-          echo "status: $(git status --porcelain | wc -l) dirty entries"
+          # 让 scripts/setlocalversion 输出为空：版本串只由 CONFIG_LOCALVERSION 决定，
+          # 避免追加 '+' 或 '-dirty' 导致与作者编译的 .ko vermagic 不匹配
+          printf '#!/bin/sh\nexit 0\n' > scripts/setlocalversion
+          chmod +x scripts/setlocalversion
+          echo "setlocalversion neutered:"
+          cat scripts/setlocalversion
 
       - name: Configure kernel
         run: |
