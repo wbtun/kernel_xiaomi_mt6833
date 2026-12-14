@@ -343,7 +343,7 @@ int min_free_kbytes = 1024;
 int extra_free_kbytes = 36846;
 int user_min_free_kbytes = -1;
 static int watermark_boost_factor __read_mostly = 15000;
-static int watermark_scale_factor = 10;
+static int watermark_scale_factor = 60; /* keepalive: 抬高 low/high 水位，提前由 kswapd 回收 */
 
 /* virt_zone is the "real" zone pages in virtual zones are taken from */
 int virt_zone;
@@ -6041,6 +6041,24 @@ void calculate_min_free_kbytes(void)
 
 	lowmem_kbytes = nr_free_buffer_pages() * (PAGE_SIZE >> 10);
 	new_min_free_kbytes = int_sqrt(lowmem_kbytes * 16);
+
+	/*
+	 * keepalive: reserve extra free pages on top of the min watermark so the
+	 * system has headroom before lmkd is triggered by memory pressure.
+	 * 4% of physical RAM, clamped to [128MB, 384MB].
+	 */
+	{
+		unsigned long total_kb = totalram_pages() << (PAGE_SHIFT - 10);
+		unsigned long extra = total_kb / 25;
+
+		if (extra < 131072)
+			extra = 131072;
+		if (extra > 393216)
+			extra = 393216;
+		extra_free_kbytes = (int)extra;
+		pr_info("keepalive: extra_free_kbytes set to %d kB\n",
+			extra_free_kbytes);
+	}
 
 	if (new_min_free_kbytes > user_min_free_kbytes)
 		min_free_kbytes = clamp(new_min_free_kbytes, 128, 262144);

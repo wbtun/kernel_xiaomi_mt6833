@@ -1,0 +1,97 @@
+name: build-keepalive
+on:
+  workflow_dispatch:
+  push:
+    branches: [ keepalive ]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 355
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev rsync zip python3 cpio
+
+      - name: Fetch Android clang r510928
+        run: |
+          set -e
+          mkdir -p "$HOME/tc"
+          cd "$HOME/tc"
+          curl -sL --retry 3 --max-time 900 -o clang.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r510928.tar.gz"
+          tar xzf clang.tar.gz
+          rm -f clang.tar.gz
+          "$HOME/tc/bin/clang" --version
+          echo "$HOME/tc/bin" >> "$GITHUB_PATH"
+
+      - name: Configure kernel
+        run: |
+          set -e
+          R="$GITHUB_WORKSPACE"
+          DM="$R/kernel_device_modules-6.6"
+          O="$R/out/kernel"
+          A=(-C "$R" O="$O" ARCH=arm64 LLVM=1 LLVM_IAS=1 KCONFIG_EXT_PREFIX="kernel_device_modules-6.6/")
+          mkdir -p "$O"
+          : > "$O/.config"
+          make "${A[@]}" gki_defconfig
+          bash "$R/scripts/kconfig/merge_config.sh" -m "$O/.config" \
+            "$DM/arch/arm64/configs/mgk_64_k66_defconfig" \
+            "$DM/kernel/configs/mt6833_overlay.config" \
+            "$DM/kernel/configs/sign.config" \
+            "$DM/kernel/configs/userdebug.config"
+          "$R/scripts/config" --file "$O/.config" \
+            -d WERROR -d DEBUG_INFO_BTF -d MMC_DW -d MODULE_SIG_FORCE -d TRIM_UNUSED_KSYMS \
+            -d DEBUG_DRIVER --set-str MICROTRUST_TEE_VERSION 400 \
+            --set-str MODULE_SIG_KEY certs/signing_key.pem \
+            -d MTK_CROSS_SCHEDULER -d CSA37F71_SENSOR_NDT -d CHARGER_MT6379 \
+            -m MTK_IMGSENSOR_ISP6S_MON -e MACH_CAMERA_MT6833 \
+            --set-str CUSTOM_KERNEL_IMGSENSOR "ov48b_qtech_main_mipi_raw ov48b_aac_main_mipi_raw ov8856_ofilm_front_mipi_raw ov8856_aac_front_mipi_raw gc02m1b_qtech_depth_mipi_mono gc02m1b_aac_depth_mipi_mono hi259h_qtech_macro_mipi_raw hi259h_aac_macro_mipi_raw ov02b10_aac_macro_mipi_raw" \
+            -d DEVICE_MODULES_CHARGER_MT6370 -m CUSTOM_KERNEL_SENSORHUB -d CAMERA_PMIC_ENABLE -d MTK_LENS \
+            -d SND_SOC_SIA91XX_V3_1_0 -d DEVICE_MODULES_SND_SOC_MT6991 -m DRM_PANEL_CAMELLIA -m NFC_ST21NFC
+          make "${A[@]}" olddefconfig
+          "$R/scripts/config" --file "$O/.config" \
+            -e SDCARD_FS -e PSTORE -e PSTORE_RAM -e PSTORE_CONSOLE -e PSTORE_PMSG -e PSTORE_FTRACE \
+            -e SERIAL_8250 -e SERIAL_8250_CONSOLE -e SERIAL_8250_MT6577 -e SERIAL_EARLYCON \
+            --set-str CMDLINE "stack_depot_disable=on cgroup_disable=pressure kasan.stacktrace=off bootconfig mem_sleep_default=s2idle"
+          "$R/scripts/config" --file "$O/.config" \
+            -e FB -e FB_DEVICE -e DRM_FBDEV_EMULATION -d FRAMEBUFFER_CONSOLE
+          "$R/scripts/config" --file "$O/.config" \
+            -d ZRAM_DEF_COMP_LZORLE -e ZRAM_DEF_COMP_LZ4 --set-str ZRAM_DEF_COMP lz4
+          make "${A[@]}" olddefconfig
+          grep -E "CONFIG_LOCALVERSION|CONFIG_CMDLINE=" "$O/.config" || true
+
+      - name: Build Image
+        run: |
+          set -o pipefail
+          R="$GITHUB_WORKSPACE"
+          O="$R/out/kernel"
+          A=(-C "$R" O="$O" ARCH=arm64 LLVM=1 LLVM_IAS=1 KCONFIG_EXT_PREFIX="kernel_device_modules-6.6/")
+          make "${A[@]}" -k -j"$(nproc)" Image 2>&1 | tee "$O/build.log"
+          ls -lh "$O/arch/arm64/boot/Image"
+
+      - name: Package
+        run: |
+          set -e
+          O="$GITHUB_WORKSPACE/out/kernel"
+          mkdir -p artifact
+          cp "$O/arch/arm64/boot/Image" artifact/Image
+          gzip -9 -c artifact/Image > artifact/Image.gz
+          cp "$O/.config" artifact/kernel.config.txt
+          cp "$O/System.map" artifact/System.map 2>/dev/null || true
+          grep -a -o -m1 "Linux version [^\"]*" artifact/Image | head -1 > artifact/version.txt || true
+          ls -lh artifact
+          cat artifact/version.txt || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-image
+          path: artifact/*
+          retention-days: 7
