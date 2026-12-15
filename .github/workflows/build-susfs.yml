@@ -1,0 +1,206 @@
+name: build-susfs
+on:
+  workflow_dispatch:
+  push:
+    branches: [ susfs ]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      PINNED_VERSION: '-4k-g24cc801b33e0'
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev rsync zip python3 cpio file git
+
+      - name: Fetch toolchain (AOSP clang-r510928 preferred)
+        run: |
+          set -u
+          mkdir -p "$HOME/tc"
+          OK=0
+          for ref in \
+            "refs/tags/android-14.0.0_r50" \
+            "refs/heads/android14-release" \
+            "refs/heads/android15-release" \
+            "refs/heads/main" \
+            "refs/heads/master"; do
+            url="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/$ref/clang-r510928.tar.gz"
+            echo "try: $url"
+            if curl -fsSL --retry 2 --max-time 600 -o /tmp/clang.tgz "$url"; then
+              if tar tzf /tmp/clang.tgz >/dev/null 2>&1; then
+                rm -rf "$HOME/tc" && mkdir -p "$HOME/tc"
+                tar xzf /tmp/clang.tgz -C "$HOME/tc" && [ -x "$HOME/tc/bin/clang" ] && OK=1 && break
+              else
+                echo "downloaded file is not a valid tar.gz"
+              fi
+            fi
+          done
+
+          if [ "$OK" != "1" ]; then
+            echo "::warning::AOSP prebuilt clang-r510928 unavailable, falling back to apt clang-18"
+            sudo apt-get install -y -qq clang-18 lld-18 llvm-18 || \
+              sudo apt-get install -y -qq clang lld llvm || true
+            mkdir -p "$HOME/tc/bin"
+            for b in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-size llvm-strip; do
+              src=$(command -v "${b}-18" || command -v "$b" || true)
+              [ -n "$src" ] && ln -sf "$src" "$HOME/tc/bin/$b"
+            done
+          fi
+
+          echo "$HOME/tc/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/tc/bin:$PATH"
+          command -v clang || { echo "::error::no clang available"; exit 1; }
+          clang --version | head -2
+
+      - name: Integrate KernelSU (builtin-new) and prepare SUSFS
+        run: |
+          set -e
+          R="$GITHUB_WORKSPACE"
+          cd "$R"
+          rm -rf KernelSU
+          ok=0
+          for i in 1 2 3; do
+            if git clone --depth 1 --branch builtin-new https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU; then ok=1; break; fi
+            rm -rf KernelSU; sleep 5
+          done
+          [ "$ok" = "1" ] || { echo "::error::cannot clone SukiSU-Nova builtin-new"; exit 1; }
+          echo "KSU commit: $(git -C KernelSU rev-parse --short HEAD) branch $(git -C KernelSU rev-parse --abbrev-ref HEAD)"
+          grep -q 'config KSU_SUSFS$' KernelSU/kernel/Kconfig || { echo "::error::KernelSU Kconfig has no KSU_SUSFS"; exit 1; }
+          grep -q 'SUSFS_VERSION' KernelSU/kernel/Makefile || { echo "::error::KernelSU Makefile has no SUSFS_VERSION check"; exit 1; }
+
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q kernelsu drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          grep -q "CONFIG_KSU" drivers/Makefile && grep -q "drivers/kernelsu/Kconfig" drivers/Kconfig
+
+          # 确认 SUSFS 内核侧文件已在树内
+          test -f fs/susfs.c && test -f include/linux/susfs.h && test -f include/linux/susfs_def.h
+          grep -q 'susfs.o' fs/Makefile || { echo "::error::fs/Makefile missing susfs.o"; exit 1; }
+
+          # 保持工作树干净，避免 scripts/setlocalversion 追加 -dirty / +
+          echo "KernelSU/" >> .git/info/exclude
+          echo "drivers/kernelsu" >> .git/info/exclude
+          git add drivers/Makefile drivers/Kconfig
+          git -c user.email=ci@local -c user.name=ci commit -q -m "ci: integrate KernelSU builtin-new" || true
+          echo "tree status after commit:"; git status --porcelain | head -5
+
+          echo "KSU_APPLIED=1" >> "$GITHUB_ENV"
+          echo "::notice::KernelSU builtin-new integrated"
+
+      - name: Configure kernel
+        run: |
+          set -e
+          export LOCALVERSION=
+          R="$GITHUB_WORKSPACE"
+          DM="$R/kernel_device_modules-6.6"
+          A=(-C "$R" ARCH=arm64 LLVM=1 LLVM_IAS=1 KCONFIG_EXT_PREFIX="kernel_device_modules-6.6/")
+
+          rm -rf "$R/.config" "$R/include/config" "$R/arch/arm64/include/generated"
+
+          make "${A[@]}" gki_defconfig
+
+          bash "$R/scripts/kconfig/merge_config.sh" -m "$R/.config" \
+            "$DM/arch/arm64/configs/mgk_64_k66_defconfig" \
+            "$DM/kernel/configs/mt6833_overlay.config" \
+            "$DM/kernel/configs/sign.config" \
+            "$DM/kernel/configs/userdebug.config"
+
+          "$R/scripts/config" --file "$R/.config" \
+            -d WERROR -d DEBUG_INFO_BTF -d MMC_DW -d MODULE_SIG_FORCE -d TRIM_UNUSED_KSYMS \
+            -d DEBUG_DRIVER --set-str MICROTRUST_TEE_VERSION 400 \
+            --set-str MODULE_SIG_KEY certs/signing_key.pem \
+            -d MTK_CROSS_SCHEDULER -d CSA37F71_SENSOR_NDT -d CHARGER_MT6379 \
+            -m MTK_IMGSENSOR_ISP6S_MON -e MACH_CAMERA_MT6833 \
+            --set-str CUSTOM_KERNEL_IMGSENSOR "ov48b_qtech_main_mipi_raw ov48b_aac_main_mipi_raw ov8856_ofilm_front_mipi_raw ov8856_aac_front_mipi_raw gc02m1b_qtech_depth_mipi_mono gc02m1b_aac_depth_mipi_mono hi259h_qtech_macro_mipi_raw hi259h_aac_macro_mipi_raw ov02b10_aac_macro_mipi_raw" \
+            -d DEVICE_MODULES_CHARGER_MT6370 -m CUSTOM_KERNEL_SENSORHUB -d CAMERA_PMIC_ENABLE -d MTK_LENS \
+            -d SND_SOC_SIA91XX_V3_1_0 -d DEVICE_MODULES_SND_SOC_MT6991 -m DRM_PANEL_CAMELLIA -m NFC_ST21NFC
+
+          make "${A[@]}" olddefconfig
+
+          "$R/scripts/config" --file "$R/.config" \
+            -e SDCARD_FS -e PSTORE -e PSTORE_RAM -e PSTORE_CONSOLE -e PSTORE_PMSG -e PSTORE_FTRACE \
+            -e SERIAL_8250 -e SERIAL_8250_CONSOLE -e SERIAL_8250_MT6577 -e SERIAL_EARLYCON \
+            --set-str CMDLINE "stack_depot_disable=on cgroup_disable=pressure kasan.stacktrace=off bootconfig mem_sleep_default=s2idle"
+          "$R/scripts/config" --file "$R/.config" \
+            -e FB -e FB_DEVICE -e DRM_FBDEV_EMULATION -d FRAMEBUFFER_CONSOLE
+          "$R/scripts/config" --file "$R/.config" \
+            -d ZRAM_DEF_COMP_LZORLE -e ZRAM_DEF_COMP_LZ4 --set-str ZRAM_DEF_COMP lz4
+
+          if [ "${KSU_APPLIED:-0}" = "1" ]; then
+            "$R/scripts/config" --file "$R/.config" \
+              -e KSU \
+              -e KSU_SUSFS -e KSU_SUSFS_INLINE_HOOK \
+              -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT -e KSU_SUSFS_SUS_KSTAT \
+              -e KSU_SUSFS_SPOOF_UNAME -e KSU_SUSFS_ENABLE_LOG \
+              -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+              -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+              -e KSU_SUSFS_OPEN_REDIRECT -e KSU_SUSFS_SUS_MAP \
+              -e KSU_SUSFS_PRIORITY_UID_FILTER
+          fi
+
+          "$R/scripts/config" --file "$R/.config" \
+            -d LOCALVERSION_AUTO --set-str LOCALVERSION "$PINNED_VERSION"
+
+          make "${A[@]}" olddefconfig
+
+          echo "=== config check ==="
+          grep -E "^CONFIG_KSU=|^CONFIG_KSU_SUSFS|^CONFIG_LOCALVERSION|^CONFIG_MODVERSIONS" "$R/.config" || true
+          if [ "${KSU_APPLIED:-0}" = "1" ]; then
+            for c in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_INLINE_HOOK CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_SPOOF_UNAME CONFIG_KSU_SUSFS_ENABLE_LOG; do
+              if ! grep -q "^$c=y" "$R/.config"; then
+                echo "::error::$c not enabled in .config"
+                exit 1
+              fi
+            done
+          fi
+
+      - name: Build Image
+        run: |
+          set -o pipefail
+          export LOCALVERSION=
+          R="$GITHUB_WORKSPACE"
+          A=(-C "$R" ARCH=arm64 LLVM=1 LLVM_IAS=1 KCONFIG_EXT_PREFIX="kernel_device_modules-6.6/")
+          make "${A[@]}" -k -j"$(nproc)" Image 2>&1 | tee "$R/build.log"
+          ls -lh "$R/arch/arm64/boot/Image"
+
+      - name: Package
+        run: |
+          set -e
+          R="$GITHUB_WORKSPACE"
+          mkdir -p artifact
+          cp "$R/arch/arm64/boot/Image" artifact/Image
+          gzip -9 -c artifact/Image > artifact/Image.gz
+          cp "$R/.config" artifact/kernel.config.txt
+          VM=$(grep -a -o -m1 -E "[0-9]+\.[0-9]+\.[0-9]+[^ ]* SMP preempt mod_unload modversions aarch64" artifact/Image || true)
+          echo "vermagic: $VM"
+          printf "%s\n" "$VM" > artifact/version.txt
+          if grep -aq "KernelSU" artifact/Image; then echo "ksu=yes" >> artifact/version.txt; else echo "ksu=no" >> artifact/version.txt; fi
+          if grep -q "^CONFIG_KSU_SUSFS=y" artifact/kernel.config.txt; then echo "susfs=yes" >> artifact/version.txt; else echo "susfs=no" >> artifact/version.txt; fi
+          if grep -aq "susfs is initialized" artifact/Image; then echo "susfs-string=present" >> artifact/version.txt; else echo "::warning::susfs init string not found in Image"; echo "susfs-string=missing" >> artifact/version.txt; fi
+          echo "susfs strings in Image: $(grep -a -o -i susfs artifact/Image | wc -l)"
+          echo "=== version ==="
+          cat artifact/version.txt
+          EXPECT="6.6.30-4k-g24cc801b33e0 SMP preempt mod_unload modversions aarch64"
+          if [ "$VM" != "$EXPECT" ]; then
+            echo "::error::vermagic mismatch, author .ko modules would refuse to load"
+            exit 1
+          fi
+          if ! grep -q "^CONFIG_KSU_SUSFS=y" artifact/kernel.config.txt; then
+            echo "::error::CONFIG_KSU_SUSFS is not enabled in final config"
+            exit 1
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-image
+          path: artifact/*
+          retention-days: 7
