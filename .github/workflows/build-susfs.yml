@@ -128,6 +128,10 @@ jobs:
             -d DEVICE_MODULES_CHARGER_MT6370 -m CUSTOM_KERNEL_SENSORHUB -d CAMERA_PMIC_ENABLE -d MTK_LENS \
             -d SND_SOC_SIA91XX_V3_1_0 -d DEVICE_MODULES_SND_SOC_MT6991 -m DRM_PANEL_CAMELLIA -m NFC_ST21NFC
 
+          # Hide kernel config from unprivileged readers: no /proc/config.gz and no embedded .config
+          "$R/scripts/config" --file "$R/.config" \
+            -d IKCONFIG -d IKCONFIG_PROC
+
           make "${A[@]}" olddefconfig
 
           "$R/scripts/config" --file "$R/.config" \
@@ -142,6 +146,7 @@ jobs:
           if [ "${KSU_APPLIED:-0}" = "1" ]; then
             "$R/scripts/config" --file "$R/.config" \
               -e KSU \
+              -e KSU_NOPRINTK \
               -e KSU_SUSFS -e KSU_SUSFS_INLINE_HOOK \
               -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT -e KSU_SUSFS_SUS_KSTAT \
               -e KSU_SUSFS_SPOOF_UNAME -e KSU_SUSFS_ENABLE_LOG \
@@ -157,14 +162,22 @@ jobs:
           make "${A[@]}" olddefconfig
 
           echo "=== config check ==="
-          grep -E "^CONFIG_KSU=|^CONFIG_KSU_SUSFS|^CONFIG_LOCALVERSION|^CONFIG_MODVERSIONS" "$R/.config" || true
+          grep -E "^CONFIG_KSU=|^CONFIG_KSU_NOPRINTK|^CONFIG_KSU_DEBUG|^CONFIG_IKCONFIG|^CONFIG_LOCALVERSION|^CONFIG_MODVERSIONS" "$R/.config" || true
+          if grep -qE '^CONFIG_IKCONFIG(_PROC)?=' "$R/.config"; then
+            echo "::error::IKCONFIG/IKCONFIG_PROC still enabled in .config"
+            exit 1
+          fi
           if [ "${KSU_APPLIED:-0}" = "1" ]; then
-            for c in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_INLINE_HOOK CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_SPOOF_UNAME CONFIG_KSU_SUSFS_ENABLE_LOG; do
+            for c in CONFIG_KSU CONFIG_KSU_NOPRINTK CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_INLINE_HOOK CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_SPOOF_UNAME CONFIG_KSU_SUSFS_ENABLE_LOG; do
               if ! grep -q "^$c=y" "$R/.config"; then
                 echo "::error::$c not enabled in .config"
                 exit 1
               fi
             done
+            if ! grep -q '^# CONFIG_KSU_DEBUG is not set' "$R/.config"; then
+              echo "::error::CONFIG_KSU_DEBUG must stay disabled for KSU_NOPRINTK"
+              exit 1
+            fi
           fi
 
       - name: Build Image
@@ -189,6 +202,14 @@ jobs:
           printf "%s\n" "$VM" > artifact/version.txt
           if grep -aq "KernelSU" artifact/Image; then echo "ksu=yes" >> artifact/version.txt; else echo "ksu=no" >> artifact/version.txt; fi
           if grep -q "^CONFIG_KSU_SUSFS=y" artifact/kernel.config.txt; then echo "susfs=yes" >> artifact/version.txt; else echo "susfs=no" >> artifact/version.txt; fi
+          if grep -q "^CONFIG_KSU_NOPRINTK=y" artifact/kernel.config.txt; then echo "noprintk=yes" >> artifact/version.txt; else echo "::error::CONFIG_KSU_NOPRINTK not enabled"; exit 1; fi
+          if grep -qE '^CONFIG_IKCONFIG(_PROC)?=' artifact/kernel.config.txt; then echo "::error::IKCONFIG still enabled"; exit 1; fi
+          echo "ikconfig=off" >> artifact/version.txt
+          if grep -aq "IKCFG_ST" artifact/Image; then
+            echo "::error::Image still contains embedded IKCONFIG block (IKCFG_ST)"
+            exit 1
+          fi
+          echo "ikcfg-magic=absent" >> artifact/version.txt
           if grep -aq "susfs is initialized" artifact/Image; then echo "susfs-string=present" >> artifact/version.txt; else echo "::warning::susfs init string not found in Image"; echo "susfs-string=missing" >> artifact/version.txt; fi
           echo "susfs strings in Image: $(grep -a -o -i susfs artifact/Image | wc -l)"
           echo "=== version ==="
