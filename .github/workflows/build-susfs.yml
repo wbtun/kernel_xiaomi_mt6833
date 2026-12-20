@@ -132,6 +132,12 @@ jobs:
           "$R/scripts/config" --file "$R/.config" \
             -d IKCONFIG -d IKCONFIG_PROC
 
+          # r3 hardening: shrink introspection surface and drop debug info
+          "$R/scripts/config" --file "$R/.config" \
+            -d KALLSYMS_ALL -d IKHEADERS \
+            -d DEBUG_INFO -d DEBUG_INFO_DWARF5 -e DEBUG_INFO_NONE \
+            -e SECURITY_DMESG_RESTRICT
+
           make "${A[@]}" olddefconfig
 
           "$R/scripts/config" --file "$R/.config" \
@@ -149,11 +155,14 @@ jobs:
               -e KSU_NOPRINTK \
               -e KSU_SUSFS -e KSU_SUSFS_INLINE_HOOK \
               -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT -e KSU_SUSFS_SUS_KSTAT \
-              -e KSU_SUSFS_SPOOF_UNAME -e KSU_SUSFS_ENABLE_LOG \
+              -e KSU_SUSFS_SPOOF_UNAME \
               -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
               -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
               -e KSU_SUSFS_OPEN_REDIRECT -e KSU_SUSFS_SUS_MAP \
               -e KSU_SUSFS_PRIORITY_UID_FILTER
+            # r3: compile out adb_root capability and all SUSFS kernel logging
+            "$R/scripts/config" --file "$R/.config" \
+              -d KSU_FEATURE_ADBROOT -d KSU_SUSFS_ENABLE_LOG
           fi
 
           "$R/scripts/config" --file "$R/.config" \
@@ -167,8 +176,28 @@ jobs:
             echo "::error::IKCONFIG/IKCONFIG_PROC still enabled in .config"
             exit 1
           fi
+          if ! grep -q '^CONFIG_KALLSYMS=y' "$R/.config"; then
+            echo "::error::CONFIG_KALLSYMS must stay enabled for KernelSU"
+            exit 1
+          fi
+          if grep -q '^CONFIG_KALLSYMS_ALL=y' "$R/.config"; then
+            echo "::error::CONFIG_KALLSYMS_ALL still enabled"
+            exit 1
+          fi
+          if grep -q '^CONFIG_IKHEADERS' "$R/.config"; then
+            echo "::error::CONFIG_IKHEADERS still enabled"
+            exit 1
+          fi
+          if grep -q '^CONFIG_DEBUG_INFO=y' "$R/.config" || ! grep -q '^CONFIG_DEBUG_INFO_NONE=y' "$R/.config"; then
+            echo "::error::DEBUG_INFO not disabled (expected DEBUG_INFO_NONE=y)"
+            exit 1
+          fi
+          if ! grep -q '^CONFIG_SECURITY_DMESG_RESTRICT=y' "$R/.config"; then
+            echo "::error::CONFIG_SECURITY_DMESG_RESTRICT not enabled"
+            exit 1
+          fi
           if [ "${KSU_APPLIED:-0}" = "1" ]; then
-            for c in CONFIG_KSU CONFIG_KSU_NOPRINTK CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_INLINE_HOOK CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_SPOOF_UNAME CONFIG_KSU_SUSFS_ENABLE_LOG; do
+            for c in CONFIG_KSU CONFIG_KSU_NOPRINTK CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_INLINE_HOOK CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_SPOOF_UNAME; do
               if ! grep -q "^$c=y" "$R/.config"; then
                 echo "::error::$c not enabled in .config"
                 exit 1
@@ -176,6 +205,14 @@ jobs:
             done
             if ! grep -q '^# CONFIG_KSU_DEBUG is not set' "$R/.config"; then
               echo "::error::CONFIG_KSU_DEBUG must stay disabled for KSU_NOPRINTK"
+              exit 1
+            fi
+            if grep -q '^CONFIG_KSU_FEATURE_ADBROOT=y' "$R/.config"; then
+              echo "::error::CONFIG_KSU_FEATURE_ADBROOT still enabled"
+              exit 1
+            fi
+            if grep -q '^CONFIG_KSU_SUSFS_ENABLE_LOG=y' "$R/.config"; then
+              echo "::error::CONFIG_KSU_SUSFS_ENABLE_LOG still enabled"
               exit 1
             fi
           fi
@@ -212,6 +249,18 @@ jobs:
           echo "ikcfg-magic=absent" >> artifact/version.txt
           if grep -aq "susfs is initialized" artifact/Image; then echo "susfs-string=present" >> artifact/version.txt; else echo "::warning::susfs init string not found in Image"; echo "susfs-string=missing" >> artifact/version.txt; fi
           echo "susfs strings in Image: $(grep -a -o -i susfs artifact/Image | wc -l)"
+          # r3 hardening asserts
+          if grep -q '^CONFIG_KALLSYMS=y' artifact/kernel.config.txt && ! grep -q '^CONFIG_KALLSYMS_ALL=y' artifact/kernel.config.txt; then echo "kallsyms-all=off" >> artifact/version.txt; else echo "::error::kallsyms_all assert failed"; exit 1; fi
+          if grep -q '^CONFIG_IKHEADERS' artifact/kernel.config.txt; then echo "::error::IKHEADERS still enabled"; exit 1; fi
+          echo "ikheaders=off" >> artifact/version.txt
+          if grep -q '^CONFIG_DEBUG_INFO=y' artifact/kernel.config.txt || ! grep -q '^CONFIG_DEBUG_INFO_NONE=y' artifact/kernel.config.txt; then echo "::error::DEBUG_INFO still enabled"; exit 1; fi
+          echo "debug-info=off" >> artifact/version.txt
+          if ! grep -q '^CONFIG_SECURITY_DMESG_RESTRICT=y' artifact/kernel.config.txt; then echo "::error::SECURITY_DMESG_RESTRICT not enabled"; exit 1; fi
+          echo "dmesg-restrict=on" >> artifact/version.txt
+          if grep -q '^CONFIG_KSU_FEATURE_ADBROOT=y' artifact/kernel.config.txt; then echo "::error::KSU_FEATURE_ADBROOT still enabled"; exit 1; fi
+          echo "ksu-adbroot=off" >> artifact/version.txt
+          if grep -q '^CONFIG_KSU_SUSFS_ENABLE_LOG=y' artifact/kernel.config.txt; then echo "::error::KSU_SUSFS_ENABLE_LOG still enabled"; exit 1; fi
+          echo "susfs-log=off" >> artifact/version.txt
           echo "=== version ==="
           cat artifact/version.txt
           EXPECT="6.6.30-4k-g24cc801b33e0 SMP preempt mod_unload modversions aarch64"
