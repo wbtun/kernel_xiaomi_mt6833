@@ -155,14 +155,16 @@ jobs:
               -e KSU_NOPRINTK \
               -e KSU_SUSFS -e KSU_SUSFS_INLINE_HOOK \
               -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT -e KSU_SUSFS_SUS_KSTAT \
-              -e KSU_SUSFS_SPOOF_UNAME \
+              -e KSU_SUSFS_SPOOF_UNAME -e KSU_SUSFS_ENABLE_LOG \
               -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
               -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
               -e KSU_SUSFS_OPEN_REDIRECT -e KSU_SUSFS_SUS_MAP \
               -e KSU_SUSFS_PRIORITY_UID_FILTER
-            # r3: compile out adb_root capability and all SUSFS kernel logging
+            # r3: compile out adb_root capability
+            # (KSU_SUSFS_ENABLE_LOG stays y: upstream susfs.c uses SUSFS_LOGI_RL unguarded, build breaks when off;
+            #  runtime logging is already disabled via enable_log=false in susfs_config)
             "$R/scripts/config" --file "$R/.config" \
-              -d KSU_FEATURE_ADBROOT -d KSU_SUSFS_ENABLE_LOG
+              -d KSU_FEATURE_ADBROOT
           fi
 
           "$R/scripts/config" --file "$R/.config" \
@@ -197,7 +199,7 @@ jobs:
             exit 1
           fi
           if [ "${KSU_APPLIED:-0}" = "1" ]; then
-            for c in CONFIG_KSU CONFIG_KSU_NOPRINTK CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_INLINE_HOOK CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_SPOOF_UNAME; do
+            for c in CONFIG_KSU CONFIG_KSU_NOPRINTK CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_INLINE_HOOK CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_SPOOF_UNAME CONFIG_KSU_SUSFS_ENABLE_LOG; do
               if ! grep -q "^$c=y" "$R/.config"; then
                 echo "::error::$c not enabled in .config"
                 exit 1
@@ -209,10 +211,6 @@ jobs:
             fi
             if grep -q '^CONFIG_KSU_FEATURE_ADBROOT=y' "$R/.config"; then
               echo "::error::CONFIG_KSU_FEATURE_ADBROOT still enabled"
-              exit 1
-            fi
-            if grep -q '^CONFIG_KSU_SUSFS_ENABLE_LOG=y' "$R/.config"; then
-              echo "::error::CONFIG_KSU_SUSFS_ENABLE_LOG still enabled"
               exit 1
             fi
           fi
@@ -259,8 +257,6 @@ jobs:
           echo "dmesg-restrict=on" >> artifact/version.txt
           if grep -q '^CONFIG_KSU_FEATURE_ADBROOT=y' artifact/kernel.config.txt; then echo "::error::KSU_FEATURE_ADBROOT still enabled"; exit 1; fi
           echo "ksu-adbroot=off" >> artifact/version.txt
-          if grep -q '^CONFIG_KSU_SUSFS_ENABLE_LOG=y' artifact/kernel.config.txt; then echo "::error::KSU_SUSFS_ENABLE_LOG still enabled"; exit 1; fi
-          echo "susfs-log=off" >> artifact/version.txt
           echo "=== version ==="
           cat artifact/version.txt
           EXPECT="6.6.30-4k-g24cc801b33e0 SMP preempt mod_unload modversions aarch64"
