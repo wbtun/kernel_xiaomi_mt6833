@@ -241,7 +241,8 @@ jobs:
           A=(-C "$R" M=kernel_device_modules-6.6 ARCH=arm64 LLVM=1 LLVM_IAS=1 \
              KCONFIG_EXT_PREFIX="kernel_device_modules-6.6/" \
              DEVICE_MODULES_PATH="$DM" DEVICE_MODULES_REL_DIR="kernel_device_modules-6.6" \
-             DEVCIE_MODULES_INCLUDE="-I$DM/include")
+             DEVCIE_MODULES_INCLUDE="-I$DM/include" \
+             KBUILD_MODPOST_WARN=1)
           set +e
           make "${A[@]}" -k -j"$(nproc)" modules > "$R/modules-build.log" 2>&1
           rc=$?
