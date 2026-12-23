@@ -122,6 +122,7 @@ struct mt63xx_accdet_data {
 	u32 moisture_eint_offset;
 };
 static struct mt63xx_accdet_data *accdet;
+static bool accdet_bound;
 
 static struct head_dts_data accdet_dts;
 struct pwm_deb_settings *cust_pwm_deb;
@@ -3062,6 +3063,9 @@ int mt6359p_accdet_init(struct snd_soc_component *component,
 {
 	int ret;
 
+	if (!smp_load_acquire(&accdet_bound))
+		return -EPROBE_DEFER;
+
 	/* Enable Headset and 4 Buttons Jack detection */
 	ret = snd_soc_card_jack_new(card,
 				    "Headset Jack",
@@ -3086,7 +3090,7 @@ int mt6359p_accdet_init(struct snd_soc_component *component,
 }
 EXPORT_SYMBOL_GPL(mt6359p_accdet_init);
 
-static int accdet_probe(struct platform_device *pdev)
+static int accdet_do_probe(struct platform_device *pdev)
 {
 	int ret = 0;
 	struct resource *res;
@@ -3346,6 +3350,7 @@ err_chrdevregion:
 
 static int accdet_remove(struct platform_device *pdev)
 {
+	WRITE_ONCE(accdet_bound, false);
 	destroy_workqueue(accdet->eint_workqueue);
 	destroy_workqueue(accdet->dis_micbias_workqueue);
 	destroy_workqueue(accdet->accdet_workqueue);
@@ -3372,6 +3377,15 @@ static const struct file_operations accdet_fops = {
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = mt_accdet_unlocked_ioctl,
 };
+
+static int accdet_probe(struct platform_device *pdev)
+{
+	int ret = accdet_do_probe(pdev);
+
+	if (!ret)
+		smp_store_release(&accdet_bound, true);
+	return ret;
+}
 
 static struct platform_driver accdet_driver = {
 	.probe = accdet_probe,

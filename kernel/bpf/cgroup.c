@@ -41,6 +41,7 @@ bpf_prog_run_array_cg(const struct cgroup_bpf *cgrp,
 	u32 func_ret;
 
 	run_ctx.retval = retval;
+	run_ctx.retval_set = 0;
 	migrate_disable();
 	rcu_read_lock();
 	array = rcu_dereference(cgrp->effective[atype]);
@@ -53,7 +54,9 @@ bpf_prog_run_array_cg(const struct cgroup_bpf *cgrp,
 			*(ret_flags) |= (func_ret >> 1);
 			func_ret &= 1;
 		}
-		if (!func_ret && !IS_ERR_VALUE((long)run_ctx.retval))
+		if (!func_ret && (!IS_ERR_VALUE((long)run_ctx.retval) ||
+				  (atype == CGROUP_GETSOCKOPT &&
+				   !run_ctx.retval_set)))
 			run_ctx.retval = -EPERM;
 		item++;
 	}
@@ -1602,6 +1605,7 @@ BPF_CALL_1(bpf_set_retval, int, retval)
 		container_of(current->bpf_ctx, struct bpf_cg_run_ctx, run_ctx);
 
 	ctx->retval = retval;
+	ctx->retval_set = 1;
 	return 0;
 }
 
@@ -2475,6 +2479,9 @@ static u32 cg_sockopt_convert_ctx_access(enum bpf_access_type type,
 					       treg, si->src_reg,
 					       offsetof(struct bpf_cg_run_ctx, retval),
 					       si->imm);
+			*insn++ = BPF_ST_MEM(BPF_W, treg,
+					     offsetof(struct bpf_cg_run_ctx, retval_set),
+					     1);
 			*insn++ = BPF_LDX_MEM(BPF_DW, treg, si->dst_reg,
 					      offsetof(struct bpf_sockopt_kern, tmp_reg));
 		} else {
