@@ -237,6 +237,11 @@ jobs:
             fi
           fi
           if [ -f "$R/Module.symvers" ]; then echo "Module.symvers: $(wc -l < "$R/Module.symvers") lines"; else echo "::error::Module.symvers missing"; exit 1; fi
+          # external-module final link (scripts/Makefile.modfinal) needs scripts/module.lds,
+          # which `make Image` does not generate; modules_prepare creates it (plus scripts).
+          AP=(-C "$R" ARCH=arm64 LLVM=1 LLVM_IAS=1 KCONFIG_EXT_PREFIX="kernel_device_modules-6.6/")
+          make "${AP[@]}" modules_prepare > "$R/modules-prepare.log" 2>&1 || { tail -40 "$R/modules-prepare.log"; exit 1; }
+          ls -la "$R/scripts/module.lds"
           rm -f "$DM/drivers/power/supply/mt6359p_battery.ko" "$DM/drivers/power/supply/mtk_battery_manager.ko"
           A=(-C "$R" M=kernel_device_modules-6.6 ARCH=arm64 LLVM=1 LLVM_IAS=1 \
              KCONFIG_EXT_PREFIX="kernel_device_modules-6.6/" \
