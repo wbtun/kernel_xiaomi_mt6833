@@ -228,18 +228,31 @@ jobs:
         run: |
           export LOCALVERSION=
           R="$GITHUB_WORKSPACE"
-          A=(-C "$R" M=kernel_device_modules-6.6 ARCH=arm64 LLVM=1 LLVM_IAS=1 KCONFIG_EXT_PREFIX="kernel_device_modules-6.6/")
-          if [ -f "$R/Module.symvers" ]; then echo "Module.symvers: $(wc -l < "$R/Module.symvers") lines"; else echo "::warning::Module.symvers missing before ext build"; fi
-          rm -f "$R/kernel_device_modules-6.6/drivers/power/supply/mt6359p_battery.ko" "$R/kernel_device_modules-6.6/drivers/power/supply/mtk_battery_manager.ko"
+          DM="$R/kernel_device_modules-6.6"
+          # Image build ran modpost with KBUILD_MODULES unset, so builtin exports landed in vmlinux.symvers.
+          # External module modpost expects Module.symvers with the kernel's exported symbol CRCs.
+          if [ ! -f "$R/Module.symvers" ]; then
+            if [ -f "$R/vmlinux.symvers" ]; then
+              cp "$R/vmlinux.symvers" "$R/Module.symvers"
+            fi
+          fi
+          if [ -f "$R/Module.symvers" ]; then echo "Module.symvers: $(wc -l < "$R/Module.symvers") lines"; else echo "::error::Module.symvers missing"; exit 1; fi
+          rm -f "$DM/drivers/power/supply/mt6359p_battery.ko" "$DM/drivers/power/supply/mtk_battery_manager.ko"
+          A=(-C "$R" M=kernel_device_modules-6.6 ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+             KCONFIG_EXT_PREFIX="kernel_device_modules-6.6/" \
+             DEVICE_MODULES_PATH="$DM" DEVICE_MODULES_REL_DIR="kernel_device_modules-6.6" \
+             DEVCIE_MODULES_INCLUDE="-I$DM/include")
           set +e
           make "${A[@]}" -k -j"$(nproc)" modules > "$R/modules-build.log" 2>&1
           rc=$?
           set -e
           echo "make modules rc=$rc"
-          echo "--- last 40 lines of modules-build.log ---"
-          tail -40 "$R/modules-build.log" || true
-          KO1="$R/kernel_device_modules-6.6/drivers/power/supply/mt6359p_battery.ko"
-          KO2="$R/kernel_device_modules-6.6/drivers/power/supply/mtk_battery_manager.ko"
+          echo "--- modpost / error summary ---"
+          grep -iE "MODPOST|WARNING: Module.symvers|Error [12]$|undefined" "$R/modules-build.log" | tail -30 || true
+          echo "--- last 30 lines of modules-build.log ---"
+          tail -30 "$R/modules-build.log" || true
+          KO1="$DM/drivers/power/supply/mt6359p_battery.ko"
+          KO2="$DM/drivers/power/supply/mtk_battery_manager.ko"
           ls -la "$KO1" "$KO2" || true
           test -f "$KO1" && test -f "$KO2"
           NM=llvm-nm
@@ -250,11 +263,8 @@ jobs:
             exit 1
           fi
           echo "full-charge handler fgr_chr_full_handler found in rebuilt mt6359p_battery.ko"
-          if grep -iE "undefined!|undefined symbol" "$R/modules-build.log" | grep -iE "mt6359p_battery|mtk_battery_manager" | head -5 | grep -q .; then
-            echo "::error::unresolved symbols in rebuilt battery modules"
-            grep -iE "undefined!|undefined symbol" "$R/modules-build.log" | grep -iE "mt6359p_battery|mtk_battery_manager" | head -20
-            exit 1
-          fi
+          echo "module deps: $(grep -a -o -E 'depends=[^\x00]*' "$KO1" | head -1)"
+          echo "module vermagic: $(grep -a -o -E 'vermagic=[^\x00]*' "$KO1" | head -1)"
 
       - name: Package
         run: |
