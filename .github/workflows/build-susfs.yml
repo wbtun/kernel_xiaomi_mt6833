@@ -167,6 +167,14 @@ jobs:
               -d KSU_FEATURE_ADBROOT
           fi
 
+          # r5 perf: turn off runtime debug/self-check instrumentation (keeps INIT_ON_ALLOC / INIT_STACK_ALL_ZERO)
+          "$R/scripts/config" --file "$R/.config" \
+            -d DEBUG_OBJECTS -d DEBUG_OBJECTS_TIMERS \
+            -d DEBUG_ATOMIC_SLEEP -d DEBUG_PREEMPT \
+            -d SCHEDSTATS -d SCHED_DEBUG \
+            -d KFENCE -d DEBUG_KMEMLEAK -d SLUB_DEBUG \
+            -d KASAN -d KASAN_HW_TAGS
+
           "$R/scripts/config" --file "$R/.config" \
             -d LOCALVERSION_AUTO --set-str LOCALVERSION "$PINNED_VERSION"
 
@@ -214,6 +222,17 @@ jobs:
               exit 1
             fi
           fi
+          # r5 perf asserts: runtime debug instrumentation must stay off, safety init-on-alloc stays on
+          for c in DEBUG_OBJECTS DEBUG_OBJECTS_TIMERS DEBUG_ATOMIC_SLEEP DEBUG_PREEMPT SCHEDSTATS SCHED_DEBUG KFENCE DEBUG_KMEMLEAK SLUB_DEBUG KASAN KASAN_HW_TAGS; do
+            if grep -q "^CONFIG_$c=y" "$R/.config"; then
+              echo "::error::CONFIG_$c still enabled (r5 perf)"
+              exit 1
+            fi
+          done
+          if ! grep -q '^CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y' "$R/.config" || ! grep -q '^CONFIG_INIT_STACK_ALL_ZERO=y' "$R/.config"; then
+            echo "::error::INIT_ON_ALLOC / INIT_STACK_ALL_ZERO must stay enabled"
+            exit 1
+          fi
 
       - name: Build Image
         run: |
@@ -257,6 +276,13 @@ jobs:
           echo "dmesg-restrict=on" >> artifact/version.txt
           if grep -q '^CONFIG_KSU_FEATURE_ADBROOT=y' artifact/kernel.config.txt; then echo "::error::KSU_FEATURE_ADBROOT still enabled"; exit 1; fi
           echo "ksu-adbroot=off" >> artifact/version.txt
+          # r5 perf asserts
+          for c in DEBUG_OBJECTS DEBUG_OBJECTS_TIMERS DEBUG_ATOMIC_SLEEP DEBUG_PREEMPT SCHEDSTATS SCHED_DEBUG KFENCE DEBUG_KMEMLEAK SLUB_DEBUG KASAN KASAN_HW_TAGS; do
+            if grep -q "^CONFIG_$c=y" artifact/kernel.config.txt; then echo "::error::CONFIG_$c still enabled (r5 perf)"; exit 1; fi
+          done
+          echo "perf-debug=off" >> artifact/version.txt
+          if ! grep -q '^CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y' artifact/kernel.config.txt || ! grep -q '^CONFIG_INIT_STACK_ALL_ZERO=y' artifact/kernel.config.txt; then echo "::error::INIT_ON_ALLOC/INIT_STACK must stay enabled"; exit 1; fi
+          echo "init-on-alloc=on" >> artifact/version.txt
           echo "=== version ==="
           cat artifact/version.txt
           EXPECT="6.6.30-4k-g24cc801b33e0 SMP preempt mod_unload modversions aarch64"
