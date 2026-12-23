@@ -167,14 +167,6 @@ jobs:
               -d KSU_FEATURE_ADBROOT
           fi
 
-          # r5 perf: turn off runtime debug/self-check instrumentation (keeps INIT_ON_ALLOC / INIT_STACK_ALL_ZERO)
-          "$R/scripts/config" --file "$R/.config" \
-            -d DEBUG_OBJECTS -d DEBUG_OBJECTS_TIMERS \
-            -d DEBUG_ATOMIC_SLEEP -d DEBUG_PREEMPT \
-            -d SCHEDSTATS -d SCHED_DEBUG \
-            -d KFENCE -d DEBUG_KMEMLEAK -d SLUB_DEBUG \
-            -d KASAN -d KASAN_HW_TAGS
-
           "$R/scripts/config" --file "$R/.config" \
             -d LOCALVERSION_AUTO --set-str LOCALVERSION "$PINNED_VERSION"
 
@@ -222,17 +214,6 @@ jobs:
               exit 1
             fi
           fi
-          # r5 perf asserts: runtime debug instrumentation must stay off, safety init-on-alloc stays on
-          for c in DEBUG_OBJECTS DEBUG_OBJECTS_TIMERS DEBUG_ATOMIC_SLEEP DEBUG_PREEMPT SCHEDSTATS SCHED_DEBUG KFENCE DEBUG_KMEMLEAK SLUB_DEBUG KASAN KASAN_HW_TAGS; do
-            if grep -q "^CONFIG_$c=y" "$R/.config"; then
-              echo "::error::CONFIG_$c still enabled (r5 perf)"
-              exit 1
-            fi
-          done
-          if ! grep -q '^CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y' "$R/.config" || ! grep -q '^CONFIG_INIT_STACK_ALL_ZERO=y' "$R/.config"; then
-            echo "::error::INIT_ON_ALLOC / INIT_STACK_ALL_ZERO must stay enabled"
-            exit 1
-          fi
 
       - name: Build Image
         run: |
@@ -243,17 +224,53 @@ jobs:
           make "${A[@]}" -k -j"$(nproc)" Image 2>&1 | tee "$R/build.log"
           ls -lh "$R/arch/arm64/boot/Image"
 
+      - name: Build device modules (battery/gauge)
+        run: |
+          export LOCALVERSION=
+          R="$GITHUB_WORKSPACE"
+          A=(-C "$R" M=kernel_device_modules-6.6 ARCH=arm64 LLVM=1 LLVM_IAS=1 KCONFIG_EXT_PREFIX="kernel_device_modules-6.6/")
+          if [ -f "$R/Module.symvers" ]; then echo "Module.symvers: $(wc -l < "$R/Module.symvers") lines"; else echo "::warning::Module.symvers missing before ext build"; fi
+          rm -f "$R/kernel_device_modules-6.6/drivers/power/supply/mt6359p_battery.ko" "$R/kernel_device_modules-6.6/drivers/power/supply/mtk_battery_manager.ko"
+          set +e
+          make "${A[@]}" -k -j"$(nproc)" modules > "$R/modules-build.log" 2>&1
+          rc=$?
+          set -e
+          echo "make modules rc=$rc"
+          echo "--- last 40 lines of modules-build.log ---"
+          tail -40 "$R/modules-build.log" || true
+          KO1="$R/kernel_device_modules-6.6/drivers/power/supply/mt6359p_battery.ko"
+          KO2="$R/kernel_device_modules-6.6/drivers/power/supply/mtk_battery_manager.ko"
+          ls -la "$KO1" "$KO2" || true
+          test -f "$KO1" && test -f "$KO2"
+          NM=llvm-nm
+          command -v "$NM" >/dev/null 2>&1 || NM=nm
+          if ! "$NM" "$KO1" | grep -q "fgr_chr_full_handler"; then
+            echo "::error::fgr_chr_full_handler not found in rebuilt mt6359p_battery.ko"
+            grep -iE "power/supply|mt6359p|mtk_battery" "$R/modules-build.log" | tail -30 || true
+            exit 1
+          fi
+          echo "full-charge handler fgr_chr_full_handler found in rebuilt mt6359p_battery.ko"
+          if grep -iE "undefined!|undefined symbol" "$R/modules-build.log" | grep -iE "mt6359p_battery|mtk_battery_manager" | head -5 | grep -q .; then
+            echo "::error::unresolved symbols in rebuilt battery modules"
+            grep -iE "undefined!|undefined symbol" "$R/modules-build.log" | grep -iE "mt6359p_battery|mtk_battery_manager" | head -20
+            exit 1
+          fi
+
       - name: Package
         run: |
           set -e
           R="$GITHUB_WORKSPACE"
           mkdir -p artifact
           cp "$R/arch/arm64/boot/Image" artifact/Image
+          mkdir -p artifact/modules
+          cp "$R/kernel_device_modules-6.6/drivers/power/supply/mt6359p_battery.ko" artifact/modules/
+          cp "$R/kernel_device_modules-6.6/drivers/power/supply/mtk_battery_manager.ko" artifact/modules/
           gzip -9 -c artifact/Image > artifact/Image.gz
           cp "$R/.config" artifact/kernel.config.txt
           VM=$(grep -a -o -m1 -E "[0-9]+\.[0-9]+\.[0-9]+[^ ]* SMP preempt mod_unload modversions aarch64" artifact/Image || true)
           echo "vermagic: $VM"
           printf "%s\n" "$VM" > artifact/version.txt
+          echo "battery-modules=rebuilt-with-upstream" >> artifact/version.txt
           if grep -aq "KernelSU" artifact/Image; then echo "ksu=yes" >> artifact/version.txt; else echo "ksu=no" >> artifact/version.txt; fi
           if grep -q "^CONFIG_KSU_SUSFS=y" artifact/kernel.config.txt; then echo "susfs=yes" >> artifact/version.txt; else echo "susfs=no" >> artifact/version.txt; fi
           if grep -q "^CONFIG_KSU_NOPRINTK=y" artifact/kernel.config.txt; then echo "noprintk=yes" >> artifact/version.txt; else echo "::error::CONFIG_KSU_NOPRINTK not enabled"; exit 1; fi
@@ -276,13 +293,6 @@ jobs:
           echo "dmesg-restrict=on" >> artifact/version.txt
           if grep -q '^CONFIG_KSU_FEATURE_ADBROOT=y' artifact/kernel.config.txt; then echo "::error::KSU_FEATURE_ADBROOT still enabled"; exit 1; fi
           echo "ksu-adbroot=off" >> artifact/version.txt
-          # r5 perf asserts
-          for c in DEBUG_OBJECTS DEBUG_OBJECTS_TIMERS DEBUG_ATOMIC_SLEEP DEBUG_PREEMPT SCHEDSTATS SCHED_DEBUG KFENCE DEBUG_KMEMLEAK SLUB_DEBUG KASAN KASAN_HW_TAGS; do
-            if grep -q "^CONFIG_$c=y" artifact/kernel.config.txt; then echo "::error::CONFIG_$c still enabled (r5 perf)"; exit 1; fi
-          done
-          echo "perf-debug=off" >> artifact/version.txt
-          if ! grep -q '^CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y' artifact/kernel.config.txt || ! grep -q '^CONFIG_INIT_STACK_ALL_ZERO=y' artifact/kernel.config.txt; then echo "::error::INIT_ON_ALLOC/INIT_STACK must stay enabled"; exit 1; fi
-          echo "init-on-alloc=on" >> artifact/version.txt
           echo "=== version ==="
           cat artifact/version.txt
           EXPECT="6.6.30-4k-g24cc801b33e0 SMP preempt mod_unload modversions aarch64"
@@ -290,6 +300,14 @@ jobs:
             echo "::error::vermagic mismatch, author .ko modules would refuse to load"
             exit 1
           fi
+          for ko in artifact/modules/mt6359p_battery.ko artifact/modules/mtk_battery_manager.ko; do
+            MVM=$(grep -a -o -m1 -E "6\.6\.30[ -~]* SMP preempt mod_unload modversions aarch64" "$ko" || true)
+            echo "$ko vermagic: $MVM"
+            if [ "$MVM" != "$EXPECT" ]; then
+              echo "::error::$ko vermagic mismatch"
+              exit 1
+            fi
+          done
           if ! grep -q "^CONFIG_KSU_SUSFS=y" artifact/kernel.config.txt; then
             echo "::error::CONFIG_KSU_SUSFS is not enabled in final config"
             exit 1
